@@ -45,6 +45,9 @@ pub trait GpuField: GpuName {
 pub mod arkworks_bn254;
 
 #[cfg(feature = "arkworks")]
+pub mod arkworks_bls12_381;
+
+#[cfg(feature = "arkworks")]
 pub mod arkworks_macros;
 
 /// Macro to get a unique name of an item.

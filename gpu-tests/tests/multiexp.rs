@@ -6,7 +6,10 @@ use std::time::Instant;
 use ark_bn254::{Fr, G1Projective};
 use ark_ec::{CurveGroup, VariableBaseMSM};
 use ark_ff::{PrimeField, UniformRand};
-use ec_gpu::arkworks_bn254::{G1Affine, G2Affine};
+use ec_gpu::{
+    arkworks_bls12_381::{G1Affine as Bls12381G1Affine, G2Affine as Bls12381G2Affine},
+    arkworks_bn254::{G1Affine, G2Affine},
+};
 use ec_gpu_gen::multiexp::GpuAffine;
 use ec_gpu_gen::{
     multiexp::MultiexpKernel, program, rust_gpu_tools::Device, threadpool::Worker, EcError,
@@ -52,24 +55,27 @@ fn multiexp_gpu<G, Q, D>(
     pool: &Worker,
     bases: Arc<Vec<G>>,
     density_map: D,
-    exponents: Arc<Vec<Fr>>,
+    exponents: Arc<Vec<G::ScalarField>>,
     kern: &mut MultiexpKernel<G>,
 ) -> Result<G::Group, EcError>
 where
-    G: GpuAffine<ScalarField = Fr>,
+    G: GpuAffine,
     for<'a> &'a Q: QueryDensity,
     D: Send + Sync + 'static + Clone + AsRef<Q>,
 {
     let bases_gpu: Vec<G::GpuRepr> = bases.iter().map(|affine| affine.to_gpu()).collect();
     let exps_bigint: Arc<Vec<_>> = Arc::new(exponents.iter().map(|e| e.into_bigint()).collect());
-    let exps = density_map.as_ref().generate_exps::<Fr>(exps_bigint);
+    let exps = density_map
+        .as_ref()
+        .generate_exps::<G::ScalarField>(exps_bigint);
     kern.multiexp(pool, Arc::new(bases_gpu), exps, 0)
 }
 
 /// Trait to bridge our newtype wrappers with arkworks types for testing
-trait TestableAffine: GpuAffine<ScalarField = Fr> + From<Self::ArkAffine> {
-    type ArkAffine: ark_ec::AffineRepr<ScalarField = Fr> + Copy;
-    type ArkProjective: CurveGroup<Affine = Self::ArkAffine, ScalarField = Fr> + UniformRand;
+trait TestableAffine: GpuAffine + From<Self::ArkAffine> {
+    type ArkAffine: ark_ec::AffineRepr<ScalarField = Self::ScalarField> + Copy;
+    type ArkProjective: CurveGroup<Affine = Self::ArkAffine, ScalarField = Self::ScalarField>
+        + UniformRand;
 
     fn group_name() -> &'static str;
 }
@@ -89,6 +95,24 @@ impl TestableAffine for G2Affine {
 
     fn group_name() -> &'static str {
         "G2"
+    }
+}
+
+impl TestableAffine for Bls12381G1Affine {
+    type ArkAffine = ark_bls12_381::G1Affine;
+    type ArkProjective = ark_bls12_381::G1Projective;
+
+    fn group_name() -> &'static str {
+        "BLS12-381 G1"
+    }
+}
+
+impl TestableAffine for Bls12381G2Affine {
+    type ArkAffine = ark_bls12_381::G2Affine;
+    type ArkProjective = ark_bls12_381::G2Projective;
+
+    fn group_name() -> &'static str {
+        "BLS12-381 G2"
     }
 }
 
@@ -126,7 +150,9 @@ where
             samples
         );
 
-        let v: Vec<Fr> = (0..samples).map(|_| Fr::rand(&mut rng)).collect();
+        let v: Vec<G::ScalarField> = (0..samples)
+            .map(|_| G::ScalarField::rand(&mut rng))
+            .collect();
         let v_arc = Arc::new(v.clone());
 
         let mut now = Instant::now();
@@ -163,6 +189,16 @@ fn gpu_multiexp_g1_consistency() {
 #[test]
 fn gpu_multiexp_g2_consistency() {
     gpu_multiexp_consistency_test::<G2Affine>(10, 16);
+}
+
+#[test]
+fn gpu_multiexp_bls12_381_g1_consistency() {
+    gpu_multiexp_consistency_test::<Bls12381G1Affine>(10, 16);
+}
+
+#[test]
+fn gpu_multiexp_bls12_381_g2_consistency() {
+    gpu_multiexp_consistency_test::<Bls12381G2Affine>(10, 16);
 }
 
 /// Test that the small scalar optimization works correctly.

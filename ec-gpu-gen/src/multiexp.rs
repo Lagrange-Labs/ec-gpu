@@ -125,124 +125,154 @@ fn compute_max_scalar_bits(scalars: &[[u8; 32]]) -> usize {
     max_bits.max(1)
 }
 
-/// GPU-compatible representation of an affine point.
-/// Coordinates are stored as 32-byte little-endian field elements in Montgomery form.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
-pub struct G1AffineM {
-    /// X coordinate as 32 bytes in little-endian Montgomery form
-    pub x: [u8; 32],
-    /// Y coordinate as 32 bytes in little-endian Montgomery form
-    pub y: [u8; 32],
-}
-
-#[cfg(feature = "arkworks")]
-fn fq_to_montgomery_bytes(f: &ark_bn254::Fq) -> [u8; 32] {
-    // Arkworks stores Fq as 4 u64 limbs in Montgomery form
-    // We need the raw Montgomery representation, not the serialized (standard) form
-    let limbs: [u64; 4] = unsafe { std::mem::transmute_copy(f) };
-    let mut out = [0u8; 32];
-    for (i, limb) in limbs.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
-    }
-    out
-}
-
-#[cfg(feature = "arkworks")]
-impl From<ark_bn254::G1Affine> for G1AffineM {
-    fn from(p: ark_bn254::G1Affine) -> Self {
-        use ark_ec::AffineRepr;
-
-        if p.is_zero() {
-            return Self::default();
-        }
-
-        Self {
-            x: fq_to_montgomery_bytes(&p.x),
-            y: fq_to_montgomery_bytes(&p.y),
-        }
-    }
-}
-
-#[cfg(feature = "arkworks")]
-impl From<&ark_bn254::G1Affine> for G1AffineM {
-    fn from(p: &ark_bn254::G1Affine) -> Self {
-        (*p).into()
-    }
-}
-
-/// GPU-compatible representation of a G2 affine point.
-/// Coordinates are stored as 64-byte little-endian Fq2 elements (each Fq2 = two 32-byte Fq elements).
+/// GPU-compatible representation of an affine point whose coordinates take `COORD` bytes each.
+///
+/// Each coordinate is the field element's Montgomery-form limbs, least significant first, as
+/// little-endian bytes; an extension-field coordinate is `c0` followed by `c1`. The point at
+/// infinity is all zeros (never a curve point on the supported curves, whose `b` is non-zero).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
-pub struct G2AffineM {
-    /// X coordinate as Fq2 (64 bytes: c0 followed by c1)
-    pub x: [u8; 64],
-    /// Y coordinate as Fq2 (64 bytes: c0 followed by c1)
-    pub y: [u8; 64],
+pub struct AffineM<const COORD: usize> {
+    /// X coordinate, `COORD` little-endian bytes in Montgomery form
+    pub x: [u8; COORD],
+    /// Y coordinate, `COORD` little-endian bytes in Montgomery form
+    pub y: [u8; COORD],
 }
 
-impl Default for G2AffineM {
+impl<const COORD: usize> Default for AffineM<COORD> {
     fn default() -> Self {
         Self {
-            x: [0u8; 64],
-            y: [0u8; 64],
+            x: [0u8; COORD],
+            y: [0u8; COORD],
         }
     }
 }
 
+/// BN254 G1: 32-byte `Fq` coordinates.
+pub type G1AffineM = AffineM<32>;
+/// BN254 G2: 64-byte `Fq2` coordinates.
+pub type G2AffineM = AffineM<64>;
+/// BLS12-381 G1: 48-byte `Fq` coordinates.
+pub type Bls12381G1AffineM = AffineM<48>;
+/// BLS12-381 G2: 96-byte `Fq2` coordinates.
+pub type Bls12381G2AffineM = AffineM<96>;
+
+/// Write the Montgomery-form limbs of `f` as little-endian bytes into `out`.
 #[cfg(feature = "arkworks")]
-fn fq2_to_montgomery_bytes(f: &ark_bn254::Fq2) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&fq_to_montgomery_bytes(&f.c0));
-    out[32..].copy_from_slice(&fq_to_montgomery_bytes(&f.c1));
-    out
+fn write_montgomery<P: ark_ff::FpConfig<N>, const N: usize>(f: &ark_ff::Fp<P, N>, out: &mut [u8]) {
+    // `Fp` keeps its element in Montgomery form in the public `BigInt` field: the raw
+    // representation is what the kernels expect, not the canonical one `into_bigint` returns.
+    debug_assert_eq!(out.len(), N * 8);
+    for (chunk, limb) in out.chunks_exact_mut(8).zip(f.0 .0.iter()) {
+        chunk.copy_from_slice(&limb.to_le_bytes());
+    }
 }
 
+/// `From` conversions (by value and by reference) of an arkworks affine point into its
+/// [`AffineM`], coordinates being prime-field elements.
 #[cfg(feature = "arkworks")]
-impl From<ark_bn254::G2Affine> for G2AffineM {
-    fn from(p: ark_bn254::G2Affine) -> Self {
-        use ark_ec::AffineRepr;
-
-        if p.is_zero() {
-            return Self::default();
+macro_rules! affine_m_from_fp {
+    ($affine:ty, $coord:literal) => {
+        impl From<$affine> for AffineM<$coord> {
+            fn from(p: $affine) -> Self {
+                use ark_ec::AffineRepr;
+                let mut out = Self::default();
+                if !p.is_zero() {
+                    write_montgomery(&p.x, &mut out.x);
+                    write_montgomery(&p.y, &mut out.y);
+                }
+                out
+            }
         }
 
-        Self {
-            x: fq2_to_montgomery_bytes(&p.x),
-            y: fq2_to_montgomery_bytes(&p.y),
+        impl From<&$affine> for AffineM<$coord> {
+            fn from(p: &$affine) -> Self {
+                (*p).into()
+            }
         }
-    }
+    };
+}
+
+/// Same as [`affine_m_from_fp`], coordinates being quadratic-extension elements.
+#[cfg(feature = "arkworks")]
+macro_rules! affine_m_from_fp2 {
+    ($affine:ty, $coord:literal) => {
+        impl From<$affine> for AffineM<$coord> {
+            fn from(p: $affine) -> Self {
+                use ark_ec::AffineRepr;
+                const HALF: usize = $coord / 2;
+                let mut out = Self::default();
+                if !p.is_zero() {
+                    write_montgomery(&p.x.c0, &mut out.x[..HALF]);
+                    write_montgomery(&p.x.c1, &mut out.x[HALF..]);
+                    write_montgomery(&p.y.c0, &mut out.y[..HALF]);
+                    write_montgomery(&p.y.c1, &mut out.y[HALF..]);
+                }
+                out
+            }
+        }
+
+        impl From<&$affine> for AffineM<$coord> {
+            fn from(p: &$affine) -> Self {
+                (*p).into()
+            }
+        }
+    };
+}
+
+/// [`GpuAffine`] for one of the `ec_gpu` affine wrappers.
+#[cfg(feature = "arkworks")]
+macro_rules! gpu_affine {
+    ($wrapper:ty, $coord:literal, $scalar:ty, $group:ty) => {
+        impl GpuAffine for $wrapper {
+            type GpuRepr = AffineM<$coord>;
+            type ScalarField = $scalar;
+            type Group = $group;
+
+            fn to_gpu(&self) -> AffineM<$coord> {
+                self.0.into()
+            }
+        }
+    };
 }
 
 #[cfg(feature = "arkworks")]
-impl From<&ark_bn254::G2Affine> for G2AffineM {
-    fn from(p: &ark_bn254::G2Affine) -> Self {
-        (*p).into()
-    }
-}
+affine_m_from_fp!(ark_bn254::G1Affine, 32);
+#[cfg(feature = "arkworks")]
+affine_m_from_fp2!(ark_bn254::G2Affine, 64);
+#[cfg(feature = "arkworks")]
+affine_m_from_fp!(ark_bls12_381::G1Affine, 48);
+#[cfg(feature = "arkworks")]
+affine_m_from_fp2!(ark_bls12_381::G2Affine, 96);
 
 #[cfg(feature = "arkworks")]
-impl GpuAffine for ec_gpu::arkworks_bn254::G1Affine {
-    type GpuRepr = G1AffineM;
-    type ScalarField = ark_bn254::Fr;
-    type Group = ark_bn254::G1Projective;
-
-    fn to_gpu(&self) -> G1AffineM {
-        self.0.into()
-    }
-}
-
+gpu_affine!(
+    ec_gpu::arkworks_bn254::G1Affine,
+    32,
+    ark_bn254::Fr,
+    ark_bn254::G1Projective
+);
 #[cfg(feature = "arkworks")]
-impl GpuAffine for ec_gpu::arkworks_bn254::G2Affine {
-    type GpuRepr = G2AffineM;
-    type ScalarField = ark_bn254::Fr;
-    type Group = ark_bn254::G2Projective;
-
-    fn to_gpu(&self) -> G2AffineM {
-        self.0.into()
-    }
-}
+gpu_affine!(
+    ec_gpu::arkworks_bn254::G2Affine,
+    64,
+    ark_bn254::Fr,
+    ark_bn254::G2Projective
+);
+#[cfg(feature = "arkworks")]
+gpu_affine!(
+    ec_gpu::arkworks_bls12_381::G1Affine,
+    48,
+    ark_bls12_381::Fr,
+    ark_bls12_381::G1Projective
+);
+#[cfg(feature = "arkworks")]
+gpu_affine!(
+    ec_gpu::arkworks_bls12_381::G2Affine,
+    96,
+    ark_bls12_381::Fr,
+    ark_bls12_381::G2Projective
+);
 
 impl<'a, G> SingleMultiexpKernel<'a, G>
 where
@@ -565,5 +595,53 @@ where
     /// Returns the number of kernels (one per device).
     pub fn num_kernels(&self) -> usize {
         self.kernels.len()
+    }
+}
+
+#[cfg(all(test, feature = "arkworks"))]
+mod layout_tests {
+    use ark_ec::AffineRepr;
+
+    use super::*;
+
+    fn limb_bytes(limbs: &[u64]) -> Vec<u8> {
+        limbs.iter().flat_map(|l| l.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn bls12_381_g1_coordinates_are_montgomery_limbs() {
+        let g = ark_bls12_381::G1Affine::generator();
+        let m = Bls12381G1AffineM::from(g);
+        assert_eq!(m.x.to_vec(), limb_bytes(&g.x.0 .0));
+        assert_eq!(m.y.to_vec(), limb_bytes(&g.y.0 .0));
+        assert_eq!(std::mem::size_of::<Bls12381G1AffineM>(), 96);
+    }
+
+    #[test]
+    fn bls12_381_g2_coordinates_are_c0_then_c1() {
+        let g = ark_bls12_381::G2Affine::generator();
+        let m = Bls12381G2AffineM::from(g);
+        assert_eq!(m.x[..48].to_vec(), limb_bytes(&g.x.c0.0 .0));
+        assert_eq!(m.x[48..].to_vec(), limb_bytes(&g.x.c1.0 .0));
+        assert_eq!(m.y[..48].to_vec(), limb_bytes(&g.y.c0.0 .0));
+        assert_eq!(m.y[48..].to_vec(), limb_bytes(&g.y.c1.0 .0));
+        assert_eq!(std::mem::size_of::<Bls12381G2AffineM>(), 192);
+    }
+
+    #[test]
+    fn bn254_layout_is_unchanged() {
+        let g = ark_bn254::G1Affine::generator();
+        let m = G1AffineM::from(g);
+        assert_eq!(m.x.to_vec(), limb_bytes(&g.x.0 .0));
+        assert_eq!(std::mem::size_of::<G1AffineM>(), 64);
+        assert_eq!(std::mem::size_of::<G2AffineM>(), 128);
+    }
+
+    #[test]
+    fn infinity_is_all_zeros() {
+        let m = Bls12381G1AffineM::from(ark_bls12_381::G1Affine::zero());
+        assert!(m.x.iter().chain(&m.y).all(|&b| b == 0));
+        let m = Bls12381G2AffineM::from(ark_bls12_381::G2Affine::zero());
+        assert!(m.x.iter().chain(&m.y).all(|&b| b == 0));
     }
 }

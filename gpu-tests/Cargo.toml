@@ -19,6 +19,7 @@ rayon = "1.5.3"
 ark-ff = "0.5.0"
 ark-ec = "0.5.0"
 ark-bn254 = "0.5.0"
+ark-bls12-381 = "0.5.0"
 ark-std = "0.5.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -26,6 +27,7 @@ tracing-profile.workspace = true
 
 [build-dependencies]
 ark-bn254 = { version = "0.5.0" }
+ark-bls12-381 = { version = "0.5.0" }
 ec-gpu = { path = "../ec-gpu", features = ["arkworks"] }
 ec-gpu-gen = { path = "../ec-gpu-gen", features = ["arkworks"] }
 
