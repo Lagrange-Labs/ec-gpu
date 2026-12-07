@@ -81,6 +81,9 @@ pub use source::{generate, SourceBuilder};
 #[cfg(any(feature = "cuda", feature = "opencl"))]
 pub use fft::{FftKernel, FftKernelArk, SingleFftKernel, SingleFftKernelArk};
 #[cfg(any(feature = "cuda", feature = "opencl"))]
-pub use multiexp::{G1AffineM, G2AffineM, GpuAffine, MultiexpKernel, SingleMultiexpKernel};
+pub use multiexp::{
+    AffineM, Bls12381G1AffineM, Bls12381G2AffineM, G1AffineM, G2AffineM, GpuAffine, MultiexpKernel,
+    SingleMultiexpKernel,
+};
 #[cfg(any(feature = "cuda", feature = "opencl"))]
 pub use poly_ops::{PolyOpsKernel, SinglePolyOpsKernel};
